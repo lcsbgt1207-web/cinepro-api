@@ -7,6 +7,9 @@ services:
     # Écoute seulement en local sur omen : l'accès se fait via `tailscale serve`.
     ports:
       - "127.0.0.1:8080:8080"
+    # omen-apps : réseau partagé qui permet au site cinema (nginx) de joindre cette API par son nom.
+    networks:
+      - omen-apps
     # Le cache des coordonnées est écrit dans /tmp : on le garde entre deux redémarrages.
     volumes:
       - cinepro-cache:/tmp
@@ -23,3 +26,8 @@ services:
 
 volumes:
   cinepro-cache:
+
+# Créé ici, sous ce nom fixe ; le docker-compose de cinema le rejoint (external). Lancer celui-ci en premier.
+networks:
+  omen-apps:
+    name: omen-apps
