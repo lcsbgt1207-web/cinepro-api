@@ -24,7 +24,7 @@ jobs:
 
       - name: Dépendances et vérification de la syntaxe
         run: |
-          pip install -r requirements.txt
+          pip install --require-hashes -r requirements.lock
           python -m py_compile app.py
 
       - name: Build de l'image Docker

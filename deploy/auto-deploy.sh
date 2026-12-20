@@ -45,8 +45,14 @@ REMOTE="$(git rev-parse "origin/$BRANCH")"
 [[ "$LOCAL" == "$REMOTE" ]] && exit 0
 
 # Ne prévenir qu'une fois par commit et par raison.
-already() { grep -qxF -- "$REMOTE:$1" "$STATE" 2>/dev/null; }
-mark() { echo "$REMOTE:$1" >> "$STATE"; }
+already() {
+  local reason="$1"
+  grep -qxF -- "$REMOTE:$reason" "$STATE" 2>/dev/null
+}
+mark() {
+  local reason="$1"
+  echo "$REMOTE:$reason" >> "$STATE"
+}
 
 SHORT="$(git rev-parse --short "$REMOTE")"
 SUBJECT="$(git log -1 --format=%s "$REMOTE")"
