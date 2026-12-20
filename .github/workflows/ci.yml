@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Dépendances et vérification de la syntaxe
+        run: |
+          pip install -r requirements.txt
+          python -m py_compile app.py
+
+      - name: Build de l'image Docker
+        run: docker build -t cinepro-api:ci .
+
+      - name: Test de fumée (le conteneur répond)
+        run: |
+          docker run -d --name smoke -p 8080:8080 cinepro-api:ci
+          for i in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:8080/ && ok=1 && break
+            sleep 1
+          done
+          docker logs smoke | tail -20
+          [ "${ok:-0}" = "1" ]
