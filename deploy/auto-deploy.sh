@@ -26,7 +26,7 @@ log() { echo "[auto-deploy $OWNER_REPO] $*"; }
 
 notify() {
   log "$*"
-  if [ -r "$NTFY_FILE" ]; then
+  if [[ -r "$NTFY_FILE" ]]; then
     curl -fsS -m 10 -H "Title: $OWNER_REPO" -d "$*" "$(cat "$NTFY_FILE")" >/dev/null 2>&1 || true
   fi
 }
@@ -42,10 +42,10 @@ fi
 
 LOCAL="$(git rev-parse HEAD)"
 REMOTE="$(git rev-parse "origin/$BRANCH")"
-[ "$LOCAL" = "$REMOTE" ] && exit 0
+[[ "$LOCAL" == "$REMOTE" ]] && exit 0
 
 # Ne prévenir qu'une fois par commit et par raison.
-already() { grep -qx "$REMOTE:$1" "$STATE" 2>/dev/null; }
+already() { grep -qxF -- "$REMOTE:$1" "$STATE" 2>/dev/null; }
 mark() { echo "$REMOTE:$1" >> "$STATE"; }
 
 SHORT="$(git rev-parse --short "$REMOTE")"
@@ -97,7 +97,7 @@ fi
 
 wait_healthy() {
   local waited=0
-  while [ "$waited" -lt "$HEALTH_TIMEOUT" ]; do
+  while [[ "$waited" -lt "$HEALTH_TIMEOUT" ]]; do
     if curl -fsS -m 5 -o /dev/null "$HEALTH_URL"; then return 0; fi
     sleep 3
     waited=$((waited + 3))
