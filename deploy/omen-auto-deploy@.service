@@ -1,0 +1,12 @@
+[Unit]
+Description=Déploiement automatique de %i sur omen
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=lucas
+ExecStart=/home/lucas/%i/deploy/auto-deploy.sh
+NoNewPrivileges=true
+# Un déploiement ne doit pas durer plus de 15 minutes (build + attente de santé).
+TimeoutStartSec=900

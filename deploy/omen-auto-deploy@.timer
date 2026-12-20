@@ -1,0 +1,10 @@
+[Unit]
+Description=Vérifie toutes les 2 minutes s'il y a une nouvelle version de %i
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
