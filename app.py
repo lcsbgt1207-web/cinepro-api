@@ -4,7 +4,7 @@ from allocineAPI.allocineAPI import allocineAPI
 from datetime import datetime, timedelta
 from geopy.geocoders import Nominatim
 from geopy.exc import GeocoderTimedOut
-import unicodedata, re, math, time, json, os
+import unicodedata, re, math, time, json, os, tempfile
 
 app = Flask(__name__)
 CORS(app)
@@ -12,7 +12,7 @@ api = allocineAPI()
 
 # Cache des coordonnées pour éviter de géocoder plusieurs fois la même adresse
 COORDS_CACHE = {}
-CACHE_FILE = '/tmp/coords_cache.json'
+CACHE_FILE = os.path.join(tempfile.gettempdir(), 'coords_cache.json')
 
 # Cache des séances (clé: cinema_id|date, valeur: {data, timestamp})
 SEANCES_CACHE = {}
@@ -21,6 +21,9 @@ SEANCES_CACHE_TTL = 3600  # 1 heure
 # Cache search-cinema (clé: nom normalisé, valeur: {data, timestamp})
 SEARCH_CACHE = {}
 SEARCH_CACHE_TTL = 86400  # 24 heures
+
+# Nombre maximal de jours explorés par /seances-auto (chaque jour = un appel à AlloCiné)
+MAX_JOURS = 14
 
 # Charger le cache depuis le disque si disponible
 if os.path.exists(CACHE_FILE):
@@ -224,7 +227,7 @@ def seances():
 def seances_auto():
     cinema_id = request.args.get('id', '')
     start_date = request.args.get('date', datetime.today().strftime('%Y-%m-%d'))
-    days = int(request.args.get('days', 7))
+    days = min(max(request.args.get('days', 7, type=int), 0), MAX_JOURS)
 
     if not cinema_id:
         return jsonify({"error": "id manquant"}), 400
@@ -461,4 +464,4 @@ def search_cinema():
         return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':
-    app.run(debug=False, host='0.0.0.0', port=int(os.environ.get("PORT", 8080)))
+    app.run(debug=False, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8080)))
