@@ -27,6 +27,9 @@ jobs:
           pip install --only-binary=:all: --require-hashes -r requirements.lock
           python -m py_compile app.py
 
+      - name: Tests
+        run: python -m unittest discover -s tests
+
       - name: Build de l'image Docker
         run: docker build -t cinepro-api:ci .
 

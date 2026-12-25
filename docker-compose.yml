@@ -10,7 +10,12 @@ services:
     # omen-apps : réseau partagé qui permet au site cinema (nginx) de joindre cette API par son nom.
     networks:
       - omen-apps
-    # Le cache des coordonnées est écrit dans /tmp : on le garde entre deux redémarrages.
+    # Clé d'API Cinéma (API_CINEMA_KEY=…), à créer sur omen, jamais dans le dépôt. Sans elle, l'API démarre
+    # et répond « séances indisponibles ».
+    env_file:
+      - path: .env.docker
+        required: false
+    # Le cache des séances (et le compteur du quota) est écrit dans /tmp : on le garde entre deux redémarrages.
     volumes:
       - cinepro-cache:/tmp
     read_only: true
