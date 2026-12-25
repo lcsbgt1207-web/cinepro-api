@@ -15,9 +15,11 @@ services:
     env_file:
       - path: .env.docker
         required: false
-    # Le cache des séances (et le compteur du quota) est écrit dans /tmp : on le garde entre deux redémarrages.
+    # Le cache des séances (et le compteur du quota) est écrit dans /data : on le garde entre deux redémarrages.
     volumes:
-      - cinepro-cache:/tmp
+      - seances:/data
+    tmpfs:
+      - /tmp
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -30,7 +32,7 @@ services:
       retries: 3
 
 volumes:
-  cinepro-cache:
+  seances:
 
 # Créé ici, sous ce nom fixe ; le docker-compose de cinema le rejoint (external). Lancer celui-ci en premier.
 networks:

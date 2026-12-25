@@ -20,7 +20,7 @@ app = Flask(__name__)
 
 API_URL = os.environ.get('API_CINEMA_URL', 'https://api.api-cinema.com/v1')
 API_KEY = os.environ.get('API_CINEMA_KEY', '').strip()
-CACHE_DB = os.environ.get('CACHE_DB', '/tmp/seances.db')
+CACHE_DB = os.environ.get('CACHE_DB', 'seances.db')
 MAX_PAR_JOUR = int(os.environ.get('API_CINEMA_MAX_JOUR', '30'))
 MAX_PAR_SEMAINE = int(os.environ.get('API_CINEMA_MAX_SEMAINE', '95'))
 
@@ -347,18 +347,20 @@ def search_cinema():
     return jsonify({'id': cinema['id'], 'name': cinema['nom'], 'address': cinema['adresse']})
 
 
+def seances_autour(tmdb_id, position, jour):
+    if not position or not re.fullmatch(r'[0-9]{1,10}', tmdb_id):
+        return demande_invalide('tmdb_id, lat et lng obligatoires')
+    return jsonify({'date': jour.isoformat(), 'cinemas': seances_du_film(tmdb_id, *position, jour)})
+
+
 @app.get('/seances')
 def seances():
     """Programme d'un cinéma (id), ou cinémas qui passent un film autour d'un point (tmdb_id, lat, lng)."""
     jour = lire_date()
     if not jour:
         return demande_invalide('date invalide')
-    tmdb_id = request.args.get('tmdb_id', '')
-    if tmdb_id:
-        position = lire_position()
-        if not re.fullmatch(r'[0-9]{1,10}', tmdb_id) or not position:
-            return demande_invalide('tmdb_id, lat et lng obligatoires')
-        return jsonify({'date': jour.isoformat(), 'cinemas': seances_du_film(tmdb_id, *position, jour)})
+    if request.args.get('tmdb_id'):
+        return seances_autour(request.args['tmdb_id'], lire_position(), jour)
     cinema_id = lire_id()
     if not cinema_id:
         return demande_invalide('id manquant ou invalide')

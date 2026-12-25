@@ -9,7 +9,8 @@ RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r requireme
 COPY app.py .
 
 # Utilisateur sans droits : si l'appli est compromise, elle reste dans le conteneur.
-RUN useradd --create-home --uid 10001 appuser
+RUN useradd --create-home --uid 10001 appuser && install -d -o appuser -m 700 /data
+ENV CACHE_DB=/data/seances.db
 USER appuser
 
 EXPOSE 8080
