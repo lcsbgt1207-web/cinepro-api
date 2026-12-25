@@ -1,467 +1,388 @@
+"""API des séances de CinéProche.
+
+Les horaires viennent d'API Cinéma (https://api-cinema.com), une source autorisée. L'offre gratuite est limitée
+à 100 demandes par semaine : tout est donc gardé en cache sur disque et un plafond protège le quota.
+"""
+import json
+import math
+import os
+import re
+import sqlite3
+import time
+import unicodedata
+from contextlib import closing
+from datetime import date, timedelta
+
+import requests
 from flask import Flask, jsonify, request
-from flask_cors import CORS
-from allocineAPI.allocineAPI import allocineAPI
-from datetime import datetime, timedelta
-from geopy.geocoders import Nominatim
-from geopy.exc import GeocoderTimedOut
-import unicodedata, re, math, time, json, os, tempfile
 
 app = Flask(__name__)
-CORS(app)
-api = allocineAPI()
 
-# Cache des coordonnées pour éviter de géocoder plusieurs fois la même adresse
-COORDS_CACHE = {}
-CACHE_FILE = os.path.join(tempfile.gettempdir(), 'coords_cache.json')
+API_URL = os.environ.get('API_CINEMA_URL', 'https://api.api-cinema.com/v1')
+API_KEY = os.environ.get('API_CINEMA_KEY', '').strip()
+CACHE_DB = os.environ.get('CACHE_DB', 'seances.db')
+MAX_PAR_JOUR = int(os.environ.get('API_CINEMA_MAX_JOUR', '30'))
+MAX_PAR_SEMAINE = int(os.environ.get('API_CINEMA_MAX_SEMAINE', '95'))
 
-# Cache des séances (clé: cinema_id|date, valeur: {data, timestamp})
-SEANCES_CACHE = {}
-SEANCES_CACHE_TTL = 3600  # 1 heure
+JOUR = 86400
+DUREE_PROGRAMME = JOUR           # la source relit les programmes environ une fois par jour
+DUREE_PROGRAMME_SECOURS = 3 * JOUR  # vieux programme accepté si la source ne répond pas
+DUREE_CINEMAS = 30 * JOUR
+PAUSE_APRES_ECHEC = 300
+PAR_PAGE = 50                    # maximum de l'offre gratuite
+MAX_PAGES = 4
+MAX_JOURS = 7
+RAYON_KM = 10                    # maximum de l'offre gratuite
 
-# Cache search-cinema (clé: nom normalisé, valeur: {data, timestamp})
-SEARCH_CACHE = {}
-SEARCH_CACHE_TTL = 86400  # 24 heures
+MOTS_VIDES = {'le', 'la', 'les', 'l', 'du', 'de', 'des', 'd', 'a', 'au', 'et', 'cinema', 'cinemas', 'cine', 'theatre'}
+ENSEIGNES = {'ugc', 'pathe', 'gaumont', 'mk2', 'cgr', 'megarama', 'kinepolis', 'cineville', 'multiplexe', 'cite'}
 
-# Nombre maximal de jours explorés par /seances-auto (chaque jour = un appel à AlloCiné)
-MAX_JOURS = 14
 
-# Charger le cache depuis le disque si disponible
-if os.path.exists(CACHE_FILE):
+class SourceIndisponible(Exception):
+    """La source ne peut pas répondre : clé absente, quota atteint, panne."""
+
+
+# ---------------------------------------------------------------- cache sur disque, partagé par les processus
+def base():
+    connexion = sqlite3.connect(CACHE_DB, timeout=10)
+    connexion.executescript('''
+        CREATE TABLE IF NOT EXISTS cache (cle TEXT PRIMARY KEY, valeur TEXT NOT NULL, ts REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS cinemas (id TEXT PRIMARY KEY, nom TEXT, adresse TEXT, lat REAL, lng REAL, ts REAL);
+        CREATE TABLE IF NOT EXISTS zones (lat REAL, lng REAL, rayon REAL, ts REAL);
+        CREATE TABLE IF NOT EXISTS appels (ts REAL NOT NULL);
+    ''')
+    return connexion
+
+
+def lire_cache(cle, duree):
+    with closing(base()) as db:
+        ligne = db.execute('SELECT valeur FROM cache WHERE cle = ? AND ts > ?', (cle, time.time() - duree)).fetchone()
+    return json.loads(ligne[0]) if ligne else None
+
+
+def ecrire_cache(cle, valeur):
+    maintenant = time.time()
+    with closing(base()) as db, db:
+        db.execute('REPLACE INTO cache VALUES (?, ?, ?)', (cle, json.dumps(valeur, ensure_ascii=False), maintenant))
+        db.execute('DELETE FROM cache WHERE ts < ?', (maintenant - DUREE_CINEMAS,))
+
+
+# ---------------------------------------------------------------- appels à la source
+def reserver_appel():
+    """Compte l'appel avant de le faire, ou refuse si le plafond est atteint."""
+    maintenant = time.time()
+    with closing(base()) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('DELETE FROM appels WHERE ts < ?', (maintenant - 7 * JOUR,))
+        semaine = db.execute('SELECT COUNT(*) FROM appels').fetchone()[0]
+        jour = db.execute('SELECT COUNT(*) FROM appels WHERE ts > ?', (maintenant - JOUR,)).fetchone()[0]
+        if semaine >= MAX_PAR_SEMAINE or jour >= MAX_PAR_JOUR:
+            raise SourceIndisponible('quota')
+        db.execute('INSERT INTO appels VALUES (?)', (maintenant,))
+
+
+def mettre_en_pause(secondes):
+    ecrire_cache('pause', time.time() + secondes)
+
+
+def duree_pause(reponse):
     try:
-        with open(CACHE_FILE, 'r') as f:
-            COORDS_CACHE = json.load(f)
-    except:
-        COORDS_CACHE = {}
+        return min(JOUR, max(PAUSE_APRES_ECHEC, int(reponse.headers.get('Retry-After', ''))))
+    except ValueError:
+        return PAUSE_APRES_ECHEC
 
-geolocator = Nominatim(user_agent="cinepro-app", timeout=5)
 
-def save_cache():
+def appeler(chemin, **parametres):
+    if not API_KEY:
+        raise SourceIndisponible('cle_absente')
+    if (lire_cache('pause', JOUR) or 0) > time.time():
+        raise SourceIndisponible('pause')
+    reserver_appel()
     try:
-        with open(CACHE_FILE, 'w') as f:
-            json.dump(COORDS_CACHE, f)
-    except:
-        pass
-
-def geocode_address(address):
-    """Géocode une adresse française et retourne (lat, lng) ou None."""
-    if address in COORDS_CACHE:
-        return COORDS_CACHE[address]
+        reponse = requests.get(f'{API_URL}{chemin}', params=parametres, timeout=15,
+                               headers={'Authorization': f'Bearer {API_KEY}'})
+    except requests.RequestException as erreur:
+        mettre_en_pause(PAUSE_APRES_ECHEC)
+        app.logger.warning('API Cinéma injoignable : %s', type(erreur).__name__)
+        raise SourceIndisponible('panne') from erreur
+    if reponse.status_code == 404:
+        return {'data': [], 'meta': {}}
+    if not reponse.ok:
+        mettre_en_pause(duree_pause(reponse))
+        app.logger.warning('API Cinéma a répondu %s', reponse.status_code)
+        raise SourceIndisponible('panne')
     try:
-        time.sleep(0.5)  # Respecter le rate limit Nominatim
-        location = geolocator.geocode(address + ', France')
-        if location:
-            coords = (location.latitude, location.longitude)
-            COORDS_CACHE[address] = coords
-            save_cache()
-            return coords
-    except GeocoderTimedOut:
-        pass
-    except Exception:
-        pass
-    COORDS_CACHE[address] = None
-    return None
+        return reponse.json()
+    except ValueError as erreur:
+        raise SourceIndisponible('panne') from erreur
 
-def haversine(lat1, lng1, lat2, lng2):
-    R = 6371
-    dlat = math.radians(lat2 - lat1)
-    dlng = math.radians(lng2 - lng1)
-    a = math.sin(dlat/2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlng/2)**2
-    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
 
-# Coordonnées GPS des départements (centroïdes)
-DEPT_COORDS = {
-    'departement-83191': (46.20, 5.35),
-    'departement-83178': (49.57, 3.62),
-    'departement-83111': (46.35, 3.03),
-    'departement-83185': (44.12, 6.24),
-    'departement-83186': (44.67, 6.27),
-    'departement-83187': (43.92, 7.25),
-    'departement-83112': (44.75, 4.60),
-    'departement-83129': (49.70, 4.70),
-    'departement-83155': (43.00, 1.60),
-    'departement-83130': (48.30, 4.07),
-    'departement-83138': (43.10, 2.35),
-    'departement-83151': (44.35, 2.57),
-    'departement-83104': (48.50, 7.75),
-    'departement-83188': (43.50, 5.40),
-    'departement-83160': (49.10, -0.37),
-    'departement-83181': (45.70, 0.16),
-    'departement-83182': (45.75, -0.68),
-    'departement-83123': (47.07, 2.40),
-    'departement-83143': (45.37, 1.88),
-    'departement-265496': (41.87, 9.00),
-    'departement-83115': (47.32, 4.83),
-    'departement-83119': (48.45, -3.00),
-    'departement-83144': (46.00, 2.02),
-    'departement-83106': (45.15, 0.73),
-    'departement-83193': (47.13, 6.23),
-    'departement-83189': (44.73, 5.25),
-    'departement-83168': (48.53, 2.27),
-    'departement-83163': (49.12, 1.17),
-    'departement-83120': (48.45, 1.37),
-    'departement-83139': (43.95, 4.42),
-    'departement-83152': (43.60, 1.44),
-    'departement-83153': (43.65, 0.57),
-    'departement-83107': (44.84, -0.58),
-    'departement-83199': (16.25, -61.58),
-    'departement-83201': (4.00, -53.00),
-    'departement-83105': (47.75, 7.33),
-    'departement-83133': (42.35, 9.18),
-    'departement-83113': (45.25, 3.88),
-    'departement-83132': (48.10, 5.13),
-    'departement-83136': (47.63, 6.08),
-    'departement-83198': (45.92, 6.47),
-    'departement-83145': (45.88, 1.28),
-    'departement-83169': (48.83, 2.23),
-    'departement-83140': (43.62, 3.88),
-    'departement-83121': (48.15, -1.68),
-    'departement-83125': (46.82, 1.58),
-    'departement-83126': (47.25, 0.68),
-    'departement-83194': (45.28, 5.72),
-    'departement-83135': (46.68, 5.55),
-    'departement-83108': (43.93, -0.50),
-    'departement-83127': (47.60, 1.33),
-    'departement-83195': (45.75, 4.12),
-    'departement-83173': (47.37, -1.55),
-    'departement-83128': (47.90, 2.08),
-    'departement-83154': (44.62, 1.67),
-    'departement-83109': (44.37, 0.47),
-    'departement-83141': (44.43, 3.50),
-    'departement-83174': (47.38, -0.55),
-    'departement-83161': (49.08, -1.30),
-    'departement-83131': (49.05, 4.03),
-    'departement-83200': (14.67, -61.00),
-    'departement-83175': (48.08, -0.77),
-    'departement-83146': (48.70, 6.18),
-    'departement-83147': (49.00, 5.38),
-    'departement-83122': (47.87, -2.83),
-    'departement-83148': (49.00, 6.55),
-    'departement-83116': (47.12, 3.50),
-    'departement-83158': (50.42, 3.08),
-    'departement-83179': (49.25, 2.50),
-    'departement-83162': (48.63, 0.10),
-    'ville-115755':      (48.86, 2.35),
-    'ville-83172':       (49.08, 2.08),  # Val-d'Oise (L'Isle-Adam, Cergy...)
-    'ville-83166':       (48.75, 2.92),  # Val-de-Marne
-    'ville-83170':       (48.92, 2.40),  # Seine-Saint-Denis
-    'ville-83171':       (48.78, 2.48),  # Seine-et-Marne ouest
-    'ville-83179':       (49.25, 2.50),  # Oise sud
-    'departement-83159': (50.45, 2.55),
-    'departement-83114': (45.77, 3.08),
-    'departement-83110': (43.38, -0.77),
-    'departement-83142': (42.70, 2.90),
-    'departement-83202': (45.75, 4.85),
-    'departement-83196': (46.65, 4.87),
-    'departement-83117': (47.98, 0.17),
-    'departement-83197': (45.47, 6.43),
-    'departement-83166': (48.75, 2.92),
-    'departement-83164': (49.65, 1.08),
-    'departement-83170': (48.92, 2.40),
-    'departement-83180': (49.92, 2.30),
-    'departement-83156': (43.93, 2.15),
-    'departement-83157': (44.00, 1.35),
-    'departement-83171': (48.78, 2.48),
-    'departement-83172': (49.08, 2.08),
-    'departement-83190': (43.97, 5.35),
-    'departement-83177': (46.67, -1.43),
-    'departement-83184': (46.52, 0.43),
-    'departement-83149': (48.17, 6.45),
-    'departement-83118': (47.80, 3.57),
-    'departement-83167': (48.78, 1.83),
-    'departement-83183': (46.57, -0.38),
-    'departement-83206': (48.75, 2.92),
-    'departement-83207': (48.78, 1.83),
-    'departement-83210': (48.53, 2.27),
-    'departement-83211': (48.83, 2.23),
-    'departement-83212': (48.92, 2.40),
-    'departement-83213': (48.78, 2.48),
-    'departement-83214': (49.05, 2.13),
-}
+# ---------------------------------------------------------------- cinémas
+def normaliser(texte):
+    texte = unicodedata.normalize('NFD', str(texte or '').lower())
+    texte = ''.join(c for c in texte if unicodedata.category(c) != 'Mn')
+    return re.sub(r'[^a-z0-9]+', ' ', texte).split()
 
-def normalize(text):
-    text = str(text).lower()
-    text = unicodedata.normalize('NFD', text)
-    text = ''.join(c for c in text if unicodedata.category(c) != 'Mn')
-    text = re.sub(r'[^a-z0-9 ]', ' ', text)
-    return re.sub(r'\s+', ' ', text).strip()
 
-def find_nearest_depts(lat, lng, top_n=3):
-    distances = []
-    seen = set()
-    for dept_id, (dlat, dlng) in DEPT_COORDS.items():
-        if dept_id not in seen:
-            seen.add(dept_id)
-            d = haversine(lat, lng, dlat, dlng)
-            distances.append((d, dept_id))
-    distances.sort()
-    return [dept_id for _, dept_id in distances[:top_n]]
+def distance_km(lat1, lng1, lat2, lng2):
+    a = (math.sin(math.radians(lat2 - lat1) / 2) ** 2
+         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(math.radians(lng2 - lng1) / 2) ** 2)
+    return 12742 * math.asin(math.sqrt(a))
 
-@app.route('/')
+
+def score_cinema(nom, cinema, distance):
+    """Note de ressemblance entre le cinéma de Google et celui de la source, ou None si ce n'est pas le même."""
+    cherche = set(normaliser(nom)) - MOTS_VIDES
+    trouve = set(normaliser(cinema['nom'])) - MOTS_VIDES
+    communs = cherche & trouve
+    distinctifs = communs - ENSEIGNES
+    tres_proche = distance <= 0.15 and (communs or not (cherche - ENSEIGNES) or not (trouve - ENSEIGNES))
+    if not distinctifs and not tres_proche:
+        return None
+    return 2 * len(communs) / max(1, min(len(cherche), len(trouve))) - distance
+
+
+def chercher_en_cache(nom, lat, lng):
+    limite = time.time() - DUREE_CINEMAS
+    with closing(base()) as db:
+        lignes = db.execute('SELECT id, nom, adresse, lat, lng FROM cinemas WHERE ts > ? AND ABS(lat - ?) < 0.02 '
+                            'AND ABS(lng - ?) < 0.03', (limite, lat, lng)).fetchall()
+    meilleur, meilleure_note = None, None
+    for ligne in lignes:
+        cinema = dict(zip(('id', 'nom', 'adresse', 'lat', 'lng'), ligne))
+        distance = distance_km(lat, lng, cinema['lat'], cinema['lng'])
+        note = score_cinema(nom, cinema, distance) if distance <= 1 else None
+        if note is not None and (meilleure_note is None or note > meilleure_note):
+            meilleur, meilleure_note = cinema, note
+    return meilleur
+
+
+def zone_connue(lat, lng):
+    limite = time.time() - DUREE_CINEMAS
+    with closing(base()) as db:
+        zones = db.execute('SELECT lat, lng, rayon FROM zones WHERE ts > ?', (limite,)).fetchall()
+    return any(distance_km(lat, lng, z[0], z[1]) <= z[2] for z in zones)
+
+
+def charger_zone(lat, lng):
+    """Demande les cinémas autour d'un point et retient jusqu'à quelle distance la liste est complète."""
+    reponse = appeler('/cinemas', country='FR', near=f'{lat:.5f},{lng:.5f}', radius_km=RAYON_KM, limit=PAR_PAGE)
+    cinemas = [c for c in reponse.get('data') or [] if c.get('lat') is not None and c.get('lng') is not None]
+    distances = [distance_km(lat, lng, c['lat'], c['lng']) for c in cinemas]
+    if len(reponse.get('data') or []) < PAR_PAGE:
+        rayon = RAYON_KM - 1
+    elif distances == sorted(distances):
+        rayon = max(0, distances[-1] - 1)
+    else:
+        rayon = 0
+    maintenant = time.time()
+    with closing(base()) as db, db:
+        db.executemany('REPLACE INTO cinemas VALUES (?, ?, ?, ?, ?, ?)',
+                       [(str(c['id']), c.get('name') or '', c.get('address') or '', c['lat'], c['lng'], maintenant)
+                        for c in cinemas])
+        db.execute('INSERT INTO zones VALUES (?, ?, ?, ?)', (lat, lng, rayon, maintenant))
+
+
+def trouver_cinema(nom, lat, lng):
+    cinema = chercher_en_cache(nom, lat, lng)
+    if cinema or zone_connue(lat, lng):
+        return cinema
+    charger_zone(lat, lng)
+    return chercher_en_cache(nom, lat, lng)
+
+
+# ---------------------------------------------------------------- séances
+def horaire(seance):
+    version = str(seance.get('version') or '').upper()
+    lien = str(seance.get('bookingUrl') or '')
+    return {
+        'startsAt': str(seance.get('startsAt') or '')[:19],
+        'diffusionVersion': '' if version == 'UNKNOWN' else version,
+        'bookingUrl': lien if lien.startswith('https://') else '',
+    }
+
+
+def grouper_par_film(seances):
+    films = {}
+    for seance in seances:
+        film = seance.get('movie') or {}
+        titre = film.get('title')
+        if not titre:
+            continue
+        cle = seance.get('movieId') or titre
+        films.setdefault(cle, {'title': titre, 'tmdbId': film.get('tmdbId'), 'showtimes': []})
+        films[cle]['showtimes'].append(horaire(seance))
+    return list(films.values())
+
+
+def jours_complets(seances, debut, fin, derniere_page):
+    """Jours dont toutes les séances sont arrivées, alors que la source répond page par page."""
+    dates = [str(s.get('startsAt') or '')[:10] for s in seances]
+    jours = [(debut + timedelta(days=i)).isoformat() for i in range((fin - debut).days + 1)]
+    if derniere_page:
+        # Le dernier jour demandé n'est retenu que s'il a des séances : la borne de fin peut être exclue.
+        return [j for j in jours if j < fin.isoformat() or j in dates]
+    if not dates or dates != sorted(dates):
+        return []
+    return [j for j in jours if j < dates[-1]]
+
+
+def charger_programme(cinema_id, debut, jours):
+    """Demande le programme jusqu'à avoir en entier le premier jour, et garde en cache chaque jour complet."""
+    fin = debut + timedelta(days=jours + 1)
+    seances, curseur = [], None
+    for _ in range(MAX_PAGES):
+        parametres = {'from': debut.isoformat(), 'to': fin.isoformat(), 'upcoming': 'true',
+                      'include': 'movie', 'limit': PAR_PAGE}
+        if curseur:
+            parametres['cursor'] = curseur
+        reponse = appeler(f'/cinemas/{cinema_id}/showtimes', **parametres)
+        seances += [s for s in reponse.get('data') or [] if not s.get('removedAt')]
+        curseur = (reponse.get('meta') or {}).get('nextCursor')
+        complets = jours_complets(seances, debut, fin, not curseur)
+        if complets or not curseur:
+            break
+    # Programme plus long que le nombre de pages permis : on garde ce qu'on a pour le premier jour.
+    for jour in complets or [debut.isoformat()]:
+        du_jour = [s for s in seances if str(s.get('startsAt') or '').startswith(jour)]
+        ecrire_cache(f'programme|{cinema_id}|{jour}', grouper_par_film(du_jour))
+
+
+def programme(cinema_id, jour, jours=1):
+    """Films d'un cinéma pour un jour ; `jours` élargit la demande pour remplir le cache d'avance."""
+    cle = f'programme|{cinema_id}|{jour.isoformat()}'
+    films = lire_cache(cle, DUREE_PROGRAMME)
+    if films is not None:
+        return films
+    try:
+        charger_programme(cinema_id, jour, jours)
+    except SourceIndisponible:
+        films = lire_cache(cle, DUREE_PROGRAMME_SECOURS)
+        if films is None:
+            raise
+        return films
+    return lire_cache(cle, DUREE_PROGRAMME) or []
+
+
+def seances_du_film(tmdb_id, lat, lng, jour):
+    """Cinémas qui passent un film autour d'un point, aujourd'hui et demain, du plus proche au plus loin."""
+    lat, lng = round(lat, 2), round(lng, 2)
+    cle = f'film|{tmdb_id}|{lat}|{lng}|{jour.isoformat()}'
+    resultat = lire_cache(cle, JOUR / 2)
+    if resultat is not None:
+        return resultat
+    cinemas, recues = {}, 0
+    for _ in range(MAX_PAGES):
+        reponse = appeler('/showtimes', country='FR', tmdb_id=tmdb_id, near=f'{lat},{lng}', radius_km=RAYON_KM,
+                          upcoming='true', include='cinema', limit=PAR_PAGE, offset=recues,
+                          **{'from': jour.isoformat(), 'to': (jour + timedelta(days=2)).isoformat()})
+        page = reponse.get('data') or []
+        recues += len(page)
+        for seance in page:
+            ajouter_seance_du_film(cinemas, seance, lat, lng, jour)
+        if len(page) < PAR_PAGE:
+            break
+    resultat = sorted(cinemas.values(), key=lambda c: c['distanceKm'])
+    ecrire_cache(cle, resultat)
+    return resultat
+
+
+def ajouter_seance_du_film(cinemas, seance, lat, lng, jour):
+    cinema = seance.get('cinema') or {}
+    date_seance = str(seance.get('startsAt') or '')[:10]
+    permises = (jour.isoformat(), (jour + timedelta(days=1)).isoformat())
+    if seance.get('removedAt') or date_seance not in permises or cinema.get('lat') is None or cinema.get('lng') is None:
+        return
+    fiche = cinemas.setdefault(cinema.get('id'), {
+        'id': cinema.get('id'), 'name': cinema.get('name') or '', 'address': cinema.get('address') or '',
+        'lat': cinema['lat'], 'lng': cinema['lng'],
+        'distanceKm': round(distance_km(lat, lng, cinema['lat'], cinema['lng']), 2), 'showtimes': [],
+    })
+    fiche['showtimes'].append(horaire(seance))
+
+
+# ---------------------------------------------------------------- routes
+def lire_position():
+    try:
+        lat, lng = float(request.args.get('lat', '')), float(request.args.get('lng', ''))
+    except ValueError:
+        return None
+    return (lat, lng) if -90 <= lat <= 90 and -180 <= lng <= 180 else None
+
+
+def lire_date():
+    try:
+        return date.fromisoformat(request.args.get('date') or date.today().isoformat())
+    except ValueError:
+        return None
+
+
+def lire_id():
+    cinema_id = request.args.get('id', '')
+    return cinema_id if re.fullmatch(r'[\w-]{1,120}', cinema_id, re.ASCII) else None
+
+
+def demande_invalide(message):
+    return jsonify({'error': message}), 400
+
+
+@app.errorhandler(SourceIndisponible)
+def source_indisponible(erreur):
+    return jsonify({'error': 'Séances indisponibles', 'raison': str(erreur)}), 503
+
+
+@app.get('/')
 def index():
-    return jsonify({"status": "ok", "message": "CinéProche API"})
+    return jsonify({'status': 'ok', 'message': 'CinéProche API', 'seances': bool(API_KEY)})
 
-@app.route('/seances')
-def seances():
-    cinema_id = request.args.get('id', '')
-    date_str = request.args.get('date', datetime.today().strftime('%Y-%m-%d'))
-    if not cinema_id:
-        return jsonify({"error": "id manquant"}), 400
 
-    # Vérifier le cache séances
-    cache_key = f"{cinema_id}|{date_str}"
-    now = time.time()
-    if cache_key in SEANCES_CACHE:
-        entry = SEANCES_CACHE[cache_key]
-        if now - entry['ts'] < SEANCES_CACHE_TTL:
-            return jsonify({"cinema_id": cinema_id, "date": date_str, "seances": entry['data'], "cached": True})
-
-    try:
-        data = api.get_showtime(cinema_id, date_str)
-        # Sauvegarder dans le cache
-        SEANCES_CACHE[cache_key] = {'data': data, 'ts': now}
-        return jsonify({"cinema_id": cinema_id, "date": date_str, "seances": data})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/seances-auto')
-def seances_auto():
-    cinema_id = request.args.get('id', '')
-    start_date = request.args.get('date', datetime.today().strftime('%Y-%m-%d'))
-    days = min(max(request.args.get('days', 7, type=int), 0), MAX_JOURS)
-
-    if not cinema_id:
-        return jsonify({"error": "id manquant"}), 400
-
-    try:
-        base_date = datetime.strptime(start_date, '%Y-%m-%d')
-        attempts = []
-
-        for offset in range(days + 1):
-            current_date = (base_date + timedelta(days=offset)).strftime('%Y-%m-%d')
-            cache_key = f"{cinema_id}|{current_date}"
-            now = time.time()
-
-            # Vérifier le cache
-            if cache_key in SEANCES_CACHE and now - SEANCES_CACHE[cache_key]['ts'] < SEANCES_CACHE_TTL:
-                data = SEANCES_CACHE[cache_key]['data']
-                count = len(data) if isinstance(data, list) else 0
-                if count > 0:
-                    return jsonify({"cinema_id": cinema_id, "requested_date": start_date,
-                                    "date": current_date, "auto": True, "cached": True,
-                                    "attempts": attempts, "seances": data})
-                continue
-
-            try:
-                data = api.get_showtime(cinema_id, current_date)
-                count = len(data) if isinstance(data, list) else 0
-                SEANCES_CACHE[cache_key] = {'data': data, 'ts': now}
-                attempts.append({"date": current_date, "count": count})
-                if count > 0:
-                    return jsonify({"cinema_id": cinema_id, "requested_date": start_date,
-                                    "date": current_date, "auto": True,
-                                    "attempts": attempts, "seances": data})
-            except Exception as inner_error:
-                attempts.append({"date": current_date, "error": str(inner_error)})
-
-        return jsonify({"cinema_id": cinema_id, "requested_date": start_date,
-                        "date": start_date, "auto": True, "attempts": attempts, "seances": []})
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/cinemas')
-def cinemas():
-    location_id = request.args.get('loc', '')
-    try:
-        user_lat = float(request.args.get('lat', 0))
-        user_lng = float(request.args.get('lng', 0))
-    except:
-        user_lat, user_lng = 0, 0
-
-    if not location_id:
-        return jsonify({"error": "loc manquant"}), 400
-    try:
-        data = api.get_cinema(location_id)
-        cinemas_list = data if isinstance(data, list) else data.get('cinemas', [])
-
-        result = []
-        for c in cinemas_list:
-            address = c.get('address', '')
-            coords = geocode_address(address)
-            cinema = {
-                "id": c.get('id'),
-                "name": c.get('name'),
-                "address": address,
-                "lat": coords[0] if coords else None,
-                "lng": coords[1] if coords else None,
-            }
-            if user_lat and user_lng and coords:
-                cinema['distance_km'] = round(haversine(user_lat, user_lng, coords[0], coords[1]), 2)
-            result.append(cinema)
-
-        if user_lat and user_lng:
-            result.sort(key=lambda x: x.get('distance_km', 9999))
-
-        return jsonify({"cinemas": result})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/cinemas-proches')
-def cinemas_proches():
-    try:
-        lat = float(request.args.get('lat', 0))
-        lng = float(request.args.get('lng', 0))
-        radius_km = float(request.args.get('radius_km', 30))
-    except:
-        return jsonify({"error": "lat/lng invalides"}), 400
-
-    if not lat or not lng:
-        return jsonify({"error": "lat et lng obligatoires"}), 400
-
-    try:
-        dept_ids = find_nearest_depts(lat, lng, top_n=2)
-        all_cinemas = []
-        seen_ids = set()
-
-        for dept_id in dept_ids:
-            try:
-                data = api.get_cinema(dept_id)
-                cinemas_list = data if isinstance(data, list) else data.get('cinemas', [])
-                for c in cinemas_list:
-                    if c.get('id') in seen_ids:
-                        continue
-                    seen_ids.add(c.get('id'))
-                    address = c.get('address', '')
-                    coords = geocode_address(address)
-                    if not coords:
-                        continue
-                    dist = haversine(lat, lng, coords[0], coords[1])
-                    if dist > radius_km:
-                        continue
-                    all_cinemas.append({
-                        "id": c.get('id'),
-                        "name": c.get('name'),
-                        "address": address,
-                        "lat": coords[0],
-                        "lng": coords[1],
-                        "distance_km": round(dist, 2)
-                    })
-            except:
-                continue
-
-        all_cinemas.sort(key=lambda x: x['distance_km'])
-        return jsonify({"cinemas": all_cinemas, "count": len(all_cinemas)})
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/villes')
-def villes():
-    try:
-        data = api.get_top_villes()
-        return jsonify({"villes": data})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/departements')
-def departements():
-    try:
-        data = api.get_departements()
-        return jsonify({"departements": data})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/search-cinema')
+@app.get('/search-cinema')
 def search_cinema():
-    name = request.args.get('name', '').strip()
-    try:
-        lat = float(request.args.get('lat', 0))
-        lng = float(request.args.get('lng', 0))
-    except:
-        lat, lng = 0, 0
+    nom, position = request.args.get('name', '').strip(), lire_position()
+    if not nom or not position:
+        return demande_invalide('name, lat et lng obligatoires')
+    cinema = trouver_cinema(nom, *position)
+    if not cinema:
+        return jsonify({'id': None, 'message': 'Cinéma non trouvé'})
+    return jsonify({'id': cinema['id'], 'name': cinema['nom'], 'address': cinema['adresse']})
 
-    if not name:
-        return jsonify({"error": "name manquant"}), 400
 
-    # Clé de cache incluant lat/lng arrondis pour distinguer les cinémas homonymes
-    lat_r = round(lat, 2)
-    lng_r = round(lng, 2)
-    cache_key = f"{normalize(name)}|{lat_r}|{lng_r}"
-    now = time.time()
-    if cache_key in SEARCH_CACHE:
-        entry = SEARCH_CACHE[cache_key]
-        if now - entry['ts'] < SEARCH_CACHE_TTL:
-            return jsonify({**entry['data'], "cached": True})
+def seances_autour(tmdb_id, position, jour):
+    if not position or not re.fullmatch(r'[0-9]{1,10}', tmdb_id):
+        return demande_invalide('tmdb_id, lat et lng obligatoires')
+    return jsonify({'date': jour.isoformat(), 'cinemas': seances_du_film(tmdb_id, *position, jour)})
 
-    try:
-        STOP_WORDS = {'le', 'la', 'les', 'du', 'de', 'des', 'salle', 'theatre', 'cine', 'cinema'}
-        name_norm = normalize(name)
-        # Garder tous les mots significatifs (longueur > 2, hors stop words)
-        mots = [w for w in name_norm.split() if len(w) > 2 and w not in STOP_WORDS]
 
-        # Si aucun mot significatif, utiliser tous les mots de plus de 2 lettres
-        if not mots:
-            mots = [w for w in name_norm.split() if len(w) > 2]
+@app.get('/seances')
+def seances():
+    """Programme d'un cinéma (id), ou cinémas qui passent un film autour d'un point (tmdb_id, lat, lng)."""
+    jour = lire_date()
+    if not jour:
+        return demande_invalide('date invalide')
+    if request.args.get('tmdb_id'):
+        return seances_autour(request.args['tmdb_id'], lire_position(), jour)
+    cinema_id = lire_id()
+    if not cinema_id:
+        return demande_invalide('id manquant ou invalide')
+    return jsonify({'cinema_id': cinema_id, 'date': jour.isoformat(), 'seances': programme(cinema_id, jour)})
 
-        if lat and lng:
-            # Chercher dans plus de départements pour couvrir les zones frontières
-            locations_to_search = find_nearest_depts(lat, lng, top_n=8)
-        else:
-            villes_data = api.get_top_villes()
-            locations_to_search = [v['id'] for v in villes_data if 'id' in v] if isinstance(villes_data, list) else []
 
-        best = None
-        best_score = -1
+@app.get('/seances-auto')
+def seances_auto():
+    """Programme du premier jour qui a des séances, à partir de la date demandée."""
+    cinema_id, debut = lire_id(), lire_date()
+    if not cinema_id or not debut:
+        return demande_invalide('id ou date invalide')
+    jours = min(MAX_JOURS, max(0, request.args.get('days', MAX_JOURS, type=int)))
+    trouve, films = debut, []
+    for i in range(jours + 1):
+        films = programme(cinema_id, debut + timedelta(days=i), max(1, jours - i))
+        if films:
+            trouve = debut + timedelta(days=i)
+            break
+    return jsonify({'cinema_id': cinema_id, 'requested_date': debut.isoformat(), 'date': trouve.isoformat(),
+                    'auto': True, 'seances': films})
 
-        for loc_id in locations_to_search:
-            try:
-                data = api.get_cinema(loc_id)
-                cinemas_list = data if isinstance(data, list) else data.get('cinemas', [])
-                for c in cinemas_list:
-                    c_name = normalize(c.get('name', ''))
-                    c_addr = normalize(c.get('address', ''))
-
-                    # Score par correspondance de mots dans le nom
-                    name_score = 0
-                    for mot in mots:
-                        if mot in c_name:
-                            name_score += 3  # Mot trouvé dans le nom : score élevé
-                        elif mot in c_addr:
-                            name_score += 1  # Mot trouvé dans l'adresse : score faible
-
-                    # Bonus si le nom du cinéma contient le nom recherché tel quel
-                    if name_norm in c_name:
-                        name_score += 5
-
-                    # Pas de geocoding ici : trop lent (50 cinémas x 0.5s = 25s de timeout)
-                    # Le scoring par nom seul suffit pour distinguer le bon cinéma
-                    total_score = name_score
-
-                    # Exiger au moins 1 mot du nom trouvé dans le nom du cinéma
-                    if name_score >= 3 and total_score > best_score:
-                        best_score = total_score
-                        best = {
-                            "id": c.get('id'),
-                            "name": c.get('name'),
-                            "address": c.get('address'),
-                            "score": total_score,
-                            "loc_id": loc_id,
-                        }
-
-                # Arrêt anticipé si match parfait sur le nom
-                if best and best_score >= len(mots) * 3 + 5:
-                    break
-            except:
-                continue
-
-        if best:
-            SEARCH_CACHE[cache_key] = {'data': best, 'ts': now}
-            return jsonify(best)
-        else:
-            return jsonify({"id": None, "message": "Cinéma non trouvé"})
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':
-    app.run(debug=False, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8080)))
+    app.run(debug=False, host='127.0.0.1', port=int(os.environ.get('PORT', '8080')))
